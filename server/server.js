@@ -384,66 +384,109 @@ async function enviarNotificacion(destinatarios, { title, body, type, extra = {}
     registrarNotificacionEnCentro(user.uid, eventKey, { title, body, type, extra })
   ));
   let erroresCentro = 0;
+  const centroGuardadoUids = new Set();
   guardados.forEach((resultado, index) => {
-    if (resultado.status === 'rejected' || (resultado.status === 'fulfilled' && resultado.value === false)) {
+    const uid = destinatarios[index]?.uid;
+    if (resultado.status === 'fulfilled' && resultado.value === true) {
+      if (uid) centroGuardadoUids.add(uid);
+      return;
+    }
+    if (resultado.status === 'rejected') {
       erroresCentro += 1;
-      const detalle = resultado.status === 'rejected'
-        ? (resultado.reason?.message || resultado.reason)
-        : 'el perfil del usuario ya no existe';
-      console.warn(`[NOTIFICACIONES] No se guardó el aviso en el centro de ${destinatarios[index]?.uid}: ${detalle}`);
+      const detalle = resultado.reason?.message || resultado.reason;
+      console.warn(`[NOTIFICACIONES] No se guardó el aviso en el centro de ${uid}: ${detalle}`);
+    } else {
+      // El perfil desapareció entre la lectura de destinatarios y la escritura.
+      // Ya no hay una cuenta válida a la que debamos enviar el aviso.
+      console.warn(`[NOTIFICACIONES] Se omitió el aviso para ${uid}: el perfil ya no existe.`);
     }
   });
 
+  // No enviar push si no se pudo guardar primero el aviso en el centro. Así un
+  // fallo temporal de Firestore no deja una entrega parcial sin posibilidad de reintento.
+  const destinatariosConCentro = destinatarios.filter(user => centroGuardadoUids.has(user.uid));
+  const eventoRef = db.collection('notificaciones_enviadas').doc(hashEventKey(eventKey));
+  const eventoSnap = eventKey ? await eventoRef.get() : null;
+  const tokensEntregados = new Set(
+    Array.isArray(eventoSnap?.data()?.tokens_entregados)
+      ? eventoSnap.data().tokens_entregados.filter(Boolean)
+      : []
+  );
+
   const mensajes = [];
-  for (const user of destinatarios) {
+  for (const user of destinatariosConCentro) {
     for (const token of user.tokens) {
+      // Un evento puede tener varios dispositivos. Guardar la huella de cada
+      // token exitoso permite reintentar solo los que fallaron temporalmente.
+      const tokenHash = hashEventKey(`${eventKey}|${user.uid}|${token}`);
+      if (tokensEntregados.has(tokenHash)) continue;
       mensajes.push({
         token,
-        data: {
-          title: String(title),
-          body: String(body),
-          type: String(type),
-          url: PUBLIC_APP_URL,
-          ...Object.fromEntries(Object.entries(extra).map(([k, v]) => [k, String(v)]))
-        },
-        // Los avisos son contenido visible y sensible al horario. La prioridad
-        // alta reduce retrasos del navegador cuando la app está en segundo plano.
-        webpush: { headers: { Urgency: 'high' } },
-        android: { priority: 'high' }
+        tokenHash,
+        uid: user.uid,
+        message: {
+          token,
+          data: {
+            title: String(title),
+            body: String(body),
+            type: String(type),
+            url: PUBLIC_APP_URL,
+            ...Object.fromEntries(Object.entries(extra).map(([k, v]) => [k, String(v)]))
+          },
+          // Los avisos son contenido visible y sensible al horario. La prioridad
+          // alta reduce retrasos del navegador cuando la app está en segundo plano.
+          webpush: { headers: { Urgency: 'high' } },
+          android: { priority: 'high' }
+        }
       });
     }
   }
-  if (!mensajes.length) return { successCount: 0, failureCount: 0, destinatarios: destinatarios.length, tokensDisponibles: 0, erroresCentro };
 
-  let successCount = 0;
+  // Si todos los dispositivos ya recibieron el aviso en una ejecución previa,
+  // el evento está completo aunque esta pasada no tenga mensajes nuevos.
+  if (!mensajes.length) {
+    return {
+      successCount: tokensEntregados.size,
+      failureCount: 0,
+      destinatarios: destinatarios.length,
+      tokensDisponibles: 0,
+      erroresCentro
+    };
+  }
+
+  let successCount = tokensEntregados.size;
   let failureCount = 0;
   const invalidByUser = new Map();
 
   for (let i = 0; i < mensajes.length; i += 500) {
     const chunk = mensajes.slice(i, i + 500);
-    const indexToUser = [];
-    let cursor = 0;
-    for (const user of destinatarios) {
-      for (const token of user.tokens) {
-        if (cursor >= i && cursor < i + chunk.length) indexToUser.push({ index: cursor - i, uid: user.uid, token });
-        cursor += 1;
-      }
-    }
+    const response = await messaging.sendEach(chunk.map(item => item.message));
+    const hashesEntregadosEnChunk = [];
 
-    const response = await messaging.sendEach(chunk);
     response.responses.forEach((result, localIndex) => {
+      const target = chunk[localIndex];
       if (result.success) {
         successCount += 1;
+        if (target?.tokenHash) hashesEntregadosEnChunk.push(target.tokenHash);
         return;
       }
       failureCount += 1;
-      const target = indexToUser[localIndex];
       if (target && esTokenInvalido(result.error)) {
         if (!invalidByUser.has(target.uid)) invalidByUser.set(target.uid, []);
         invalidByUser.get(target.uid).push(target.token);
       }
       console.warn('[NOTIFICACIONES] FCM rechazó un token:', result.error?.code || result.error?.message || result.error);
     });
+
+    // Registrar las entregas por dispositivo antes de pasar al siguiente lote.
+    // Así, si un lote posterior falla, no se vuelven a enviar los avisos ya entregados.
+    if (hashesEntregadosEnChunk.length) {
+      await eventoRef.set({
+        tokens_entregados: FieldValue.arrayUnion(...hashesEntregadosEnChunk),
+        ultima_entrega_push_en: FieldValue.serverTimestamp()
+      }, { merge: true });
+      hashesEntregadosEnChunk.forEach(hash => tokensEntregados.add(hash));
+    }
   }
 
   await quitarTokensInvalidos(invalidByUser);
@@ -548,6 +591,24 @@ async function enviarEventoUnico(eventKey, notification, destinatarios) {
   if (!claim) return false;
   try {
     const resultado = await enviarNotificacion(unicos, notification, eventKey);
+
+    // Si FCM aceptó algunos dispositivos y rechazó otros, conservar los éxitos
+    // y reintentar en el siguiente ciclo únicamente los tokens pendientes.
+    if (resultado.failureCount > 0) {
+      await claim.set({
+        estado: 'pendiente',
+        envios_exitosos: resultado.successCount,
+        envios_fallidos: resultado.failureCount,
+        destinatarios: resultado.destinatarios,
+        historial_guardado: true,
+        ultima_revision_en: FieldValue.serverTimestamp(),
+        procesando_hasta: FieldValue.delete(),
+        ultimo_error: `FCM rechazó ${resultado.failureCount} dispositivo(s); se reintentará.`
+      }, { merge: true });
+      console.warn(`[NOTIFICACIONES] Evento ${notification.type || eventKey} parcialmente entregado; quedan ${resultado.failureCount} dispositivo(s) por reintentar.`);
+      return false;
+    }
+
     // Sin tokens push sigue siendo una entrega válida al centro de notificaciones.
     if (!resultado.successCount) {
       if (!resultado.tokensDisponibles && resultado.erroresCentro === 0) {
@@ -570,7 +631,7 @@ async function enviarEventoUnico(eventKey, notification, destinatarios) {
     await claim.set({
       estado: 'enviado',
       envios_exitosos: resultado.successCount,
-      envios_fallidos: resultado.failureCount,
+      envios_fallidos: 0,
       destinatarios: resultado.destinatarios,
       historial_guardado: true,
       enviado_en: FieldValue.serverTimestamp(),
@@ -579,7 +640,14 @@ async function enviarEventoUnico(eventKey, notification, destinatarios) {
     }, { merge: true });
     return true;
   } catch (error) {
-    await liberarEvento(claim);
+    // No borrar el documento al fallar la operación: puede contener huellas
+    // de dispositivos que ya recibieron el aviso en un lote anterior.
+    await claim.set({
+      estado: 'pendiente',
+      ultima_revision_en: FieldValue.serverTimestamp(),
+      procesando_hasta: FieldValue.delete(),
+      ultimo_error: String(error?.message || error).slice(0, 500)
+    }, { merge: true }).catch(() => {});
     throw error;
   }
 }
@@ -598,7 +666,9 @@ async function procesarSuplencias(now, initializedAtMs) {
       const dia = Number(data.dia);
       if (!info || !Number.isInteger(dia)) continue;
       const fechaServicio = DateTime.fromObject({ year: info.anio, month: info.mes, day: dia }, { zone: APP_TIMEZONE });
-      const fechaTexto = fechaServicio.isValid ? formatoFecha(fechaServicio) : `día ${dia}`;
+      // No generar avisos de solicitudes que pertenecen a servicios ya terminados.
+      if (!fechaServicio.isValid || fechaServicio.startOf('day') < now.startOf('day')) continue;
+      const fechaTexto = formatoFecha(fechaServicio);
 
       for (const miembro of equipo) {
         if (!miembro?.suplencia_solicitada || !miembro?.id_usuario) continue;
@@ -607,6 +677,7 @@ async function procesarSuplencias(now, initializedAtMs) {
         if (eventoMs === null || eventoMs <= initializedAtMs) continue;
 
         const eventKey = `suplencia|${docSnap.id}|${miembro.id_usuario}|${eventoMs}`;
+        if (await eventoYaCompletado(eventKey)) continue;
         const destinatarios = await obtenerTodosDestinatarios(dataUsuario => !!dataUsuario.es_operador);
         const sent = await enviarEventoUnico(eventKey, {
           title: '🔄 Solicitud de suplencia',
@@ -659,12 +730,14 @@ async function procesarCanciones(now, initializedAtMs) {
       const info = parseMesAnio(data.mes_anio);
       const dia = Number(data.dia);
       const fechaServicio = info && Number.isInteger(dia)
-        ? DateTime.fromObject({ year: info.anio, month: info.mes, day: dia }, { zone: APP_TIMEZONE })
+        ? DateTime.fromObject({ year: info.anio, month: info.mes, day: dia }, { zone: APP_TIMEZONE }).startOf('day')
         : null;
-      const fechaTexto = fechaServicio?.isValid ? formatoFecha(fechaServicio) : `día ${dia}`;
+      if (!fechaServicio?.isValid || fechaServicio < now.startOf('day')) continue;
+      const eventKey = `canciones|${docSnap.id}|${updatedMs}`;
+      if (await eventoYaCompletado(eventKey)) continue;
+      const fechaTexto = formatoFecha(fechaServicio);
       const actor = await nombreUsuario(actorUid);
       const destinatarios = await obtenerDestinatarios(ids, actorUid);
-      const eventKey = `canciones|${docSnap.id}|${updatedMs}`;
 
       const sent = await enviarEventoUnico(eventKey, {
         title: '🎶 Repertorio actualizado',
@@ -688,6 +761,9 @@ async function procesarActualizacionBiblioteca(initializedAtMs) {
   if (!Number.isSafeInteger(revision) || revision < 1 || updatedMs === null || updatedMs <= initializedAtMs) return 0;
 
   const actorUid = String(data.biblioteca_actualizado_por || '').trim();
+  const eventKey = `biblioteca_canciones|${revision}|${updatedMs}`;
+  if (await eventoYaCompletado(eventKey)) return 0;
+
   let actor = 'Un director u operador';
   if (actorUid) {
     const actorSnap = await db.collection('usuarios').doc(actorUid).get();
@@ -697,7 +773,6 @@ async function procesarActualizacionBiblioteca(initializedAtMs) {
   const destinatarios = (await obtenerTodosDestinatarios()).filter(user => user.uid !== actorUid);
   const tipoCambio = String(data.biblioteca_lastChangeType || 'upsert').toLowerCase();
   const eliminado = tipoCambio === 'delete';
-  const eventKey = `biblioteca_canciones|${revision}|${updatedMs}`;
   const sent = await enviarEventoUnico(eventKey, {
     title: '🎶 Biblioteca de canciones actualizada',
     body: eliminado
@@ -794,8 +869,9 @@ async function procesarAsignaciones(now) {
             : 'asignacion_mismo_dia';
 
         for (const uid of ids) {
-          const destinatarios = await obtenerDestinatarios([uid]);
           const eventKey = `asignacion_recordatorio|${docSnap.id}|${uid}|${fechaServicio.toISODate()}|${modo}`;
+          if (await eventoYaCompletado(eventKey)) continue;
+          const destinatarios = await obtenerDestinatarios([uid]);
           const sent = await enviarEventoUnico(eventKey, {
             title,
             body,
@@ -836,8 +912,9 @@ async function procesarAsignacionesOracion(now) {
           : modo === 'dia_anterior'
             ? 'oracion_dia_anterior'
             : 'oracion_mismo_dia';
-        const destinatarios = await obtenerDestinatarios([uid]);
         const eventKey = `oracion_recordatorio|${docSnap.id}|${uid}|${fechaTextoISO}|${modo}`;
+        if (await eventoYaCompletado(eventKey)) continue;
+        const destinatarios = await obtenerDestinatarios([uid]);
         const sent = await enviarEventoUnico(eventKey, {
           title: esDiaAnterior ? '🎙️ Mañana te corresponde la oración' : '🎙️ Hoy te corresponde la oración',
           body: `${esDiaAnterior ? 'Mañana' : 'Hoy'} te corresponde enviar el audio de oración al grupo (${fechaLegible}).`,
@@ -932,8 +1009,9 @@ async function procesarEnsayos(now) {
             : 'aviso_ensayo_mismo_dia';
 
         for (const uid of ids) {
-          const destinatarios = await obtenerDestinatarios([uid]);
           const eventKey = `ensayo_recordatorio|${docSnap.id}|${uid}|${ensayoDt.toISODate()}|${modo}`;
+          if (await eventoYaCompletado(eventKey)) continue;
+          const destinatarios = await obtenerDestinatarios([uid]);
           const sent = await enviarEventoUnico(eventKey, {
             title,
             body,
@@ -1189,6 +1267,9 @@ async function procesarPublicacionHorarios(initializedAtMs) {
     // nuevos. Solo se notifica cuando la fecha de publicación es posterior a la línea base.
     if (visibleMs <= initializedAtMs) continue;
 
+    const eventKey = `horarios_visibles|${mesClave}|${visibleMs}`;
+    if (await eventoYaCompletado(eventKey)) continue;
+
     // Releer justo antes de enviar: si un operador ocultó el mes después de la
     // consulta inicial, no se anuncia como visible.
     const estadoActual = await docSnap.ref.get();
@@ -1199,7 +1280,6 @@ async function procesarPublicacionHorarios(initializedAtMs) {
     const mesTexto = info
       ? DateTime.fromObject({ year: info.anio, month: info.mes, day: 1 }, { zone: APP_TIMEZONE }).setLocale('es').toFormat("LLLL 'de' yyyy")
       : mesClave;
-    const eventKey = `horarios_visibles|${mesClave}|${visibleMs}`;
     const destinatarios = await obtenerTodosDestinatarios();
     const sent = await enviarEventoUnico(eventKey, {
       title: '📅 ¡Los horarios ya están visibles!',
@@ -1212,38 +1292,77 @@ async function procesarPublicacionHorarios(initializedAtMs) {
   return procesadas;
 }
 
-async function procesarAperturaMesSiguiente(now, initializedAtMs) {
+async function procesarAperturasDisponibilidad(now, initializedAtMs) {
   const ref = db.collection('configuracion').doc('general');
   const snap = await ref.get();
   if (!snap.exists) return 0;
+
   const data = snap.data() || {};
-  const nextMonth = now.plus({ months: 1 });
-  const nextMonthKey = numeroMesClave(nextMonth);
-  const plazoProgramado = data.plazos_disponibilidad && data.plazos_disponibilidad[nextMonthKey];
-  const inicioPlazo = String(plazoProgramado?.inicio || '');
-  const limitePlazo = String(plazoProgramado?.limite || '');
-  if (/^\d{4}-\d{2}-\d{2}$/.test(inicioPlazo)
-      && /^\d{4}-\d{2}-\d{2}$/.test(limitePlazo)
-      && inicioPlazo <= limitePlazo) return 0;
-  if (!data.siguiente_mes_abierto || String(data.siguiente_mes_abierto_para || '') !== nextMonthKey) return 0;
+  const estadosManuales = data.disponibilidades_control_manual && typeof data.disponibilidades_control_manual === 'object'
+    ? data.disponibilidades_control_manual
+    : {};
+  const plazos = data.plazos_disponibilidad && typeof data.plazos_disponibilidad === 'object'
+    ? data.plazos_disponibilidad
+    : {};
+  const mesesObjetivo = [now, now.plus({ months: 1 })];
+  let procesadas = 0;
 
-  const openedMs = toMillis(data.siguiente_mes_abierto_en);
-  if (openedMs === null || openedMs <= initializedAtMs) return 0;
+  for (const mes of mesesObjetivo) {
+    const mesClave = numeroMesClave(mes);
+    const plazo = plazos[mesClave] || {};
+    const inicio = String(plazo.inicio || '');
+    const limite = String(plazo.limite || '');
+    const inicioDate = /^\d{4}-\d{2}-\d{2}$/.test(inicio)
+      ? DateTime.fromISO(inicio, { zone: APP_TIMEZONE })
+      : null;
+    const limiteDate = /^\d{4}-\d{2}-\d{2}$/.test(limite)
+      ? DateTime.fromISO(limite, { zone: APP_TIMEZONE })
+      : null;
+    const plazoAutomaticoValido = !!inicioDate?.isValid
+      && !!limiteDate?.isValid
+      && inicio <= limite;
 
-  const eventKey = `disponibilidad_mes_siguiente|${nextMonthKey}|${openedMs}`;
-  if (await eventoYaCompletado(eventKey)) return 0;
-  const destinatarios = await obtenerDestinatariosPendientesDisponibilidad(nextMonthKey);
-  if (!destinatarios.length) {
-    await marcarEventoSinPendientes(eventKey, 'disponibilidad_mes_siguiente_abierta');
-    return 0;
+    // Las aperturas por fechas se notifican en procesarAvisosPlazoDisponibilidad.
+    // Este procesador se ocupa exclusivamente de aperturas manuales.
+    if (plazoAutomaticoValido) continue;
+
+    let estado = estadosManuales[mesClave] || null;
+    let openedMs = toMillis(estado?.abierto_en);
+    let esEstadoLegacy = false;
+
+    // Compatibilidad con la configuración anterior que solo manejaba el mes siguiente.
+    if (!estado && mesClave === mesSiguienteClave(now)
+        && data.siguiente_mes_abierto === true
+        && (!data.siguiente_mes_abierto_para || String(data.siguiente_mes_abierto_para) === mesClave)) {
+      estado = { abierto: true };
+      openedMs = toMillis(data.siguiente_mes_abierto_en);
+      esEstadoLegacy = true;
+    }
+
+    if (estado?.abierto !== true || openedMs === null || openedMs <= initializedAtMs) continue;
+
+    // Reusar la clave anterior para que una apertura ya notificada no vuelva a
+    // generar un aviso al desplegar esta versión del backend.
+    const eventKey = esEstadoLegacy
+      ? `disponibilidad_mes_siguiente|${mesClave}|${openedMs}`
+      : `disponibilidad_manual_abierta|${mesClave}|${openedMs}`;
+    if (await eventoYaCompletado(eventKey)) continue;
+
+    const destinatarios = await obtenerDestinatariosPendientesDisponibilidad(mesClave);
+    if (!destinatarios.length) {
+      await marcarEventoSinPendientes(eventKey, 'disponibilidad_manual_abierta');
+      continue;
+    }
+
+    const sent = await enviarEventoUnico(eventKey, {
+      title: '🗓️ Disponibilidades abiertas',
+      body: `Ya puedes llenar tu disponibilidad para ${mes.setLocale('es').toFormat("LLLL 'de' yyyy")}.`,
+      type: 'disponibilidad_manual_abierta',
+      extra: { mes_anio: mesClave }
+    }, destinatarios);
+    if (sent) procesadas += 1;
   }
-  const sent = await enviarEventoUnico(eventKey, {
-    title: '🗓️ Disponibilidades abiertas',
-    body: `Ya puedes llenar tu disponibilidad para ${nextMonth.setLocale('es').toFormat("LLLL 'de' yyyy")}.`,
-    type: 'disponibilidad_mes_siguiente_abierta',
-    extra: { mes_anio: nextMonthKey }
-  }, destinatarios);
-  return sent ? 1 : 0;
+  return procesadas;
 }
 
 async function procesarAvisosPlazoDisponibilidad(now) {
@@ -1253,8 +1372,12 @@ async function procesarAvisosPlazoDisponibilidad(now) {
   if (!plazos || typeof plazos !== 'object') return 0;
 
   const hoy = now.toISODate();
+  const mesesGestionables = new Set([numeroMesClave(now), mesSiguienteClave(now)]);
   let procesadas = 0;
   for (const [mesClave, plazo] of Object.entries(plazos)) {
+    // Solo se notifican los períodos que la aplicación permite gestionar:
+    // mes actual y mes siguiente. Evita avisos atrasados de configuraciones antiguas.
+    if (!mesesGestionables.has(String(mesClave))) continue;
     const inicioTexto = String(plazo?.inicio || '');
     const limiteTexto = String(plazo?.limite || '');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(inicioTexto)
@@ -1359,7 +1482,7 @@ async function ejecutarRevision() {
       procesarAsignacionesOracion(inicio),
       procesarEnsayos(inicio),
       procesarRecordatoriosManuales(inicio),
-      procesarAperturaMesSiguiente(inicio, initializedAtMs),
+      procesarAperturasDisponibilidad(inicio, initializedAtMs),
       procesarPublicacionHorarios(initializedAtMs),
       procesarAvisosPlazoDisponibilidad(inicio)
     ]);
@@ -1370,10 +1493,10 @@ async function ejecutarRevision() {
         `${errores.length} proceso(s) de notificación fallaron.`
       );
     }
-    const [suplencias, canciones, biblioteca, asignaciones, oraciones, ensayos, recordatoriosManuales, aperturaMes, publicacionHorarios, plazosDisponibilidad] = resultados.map(resultado => resultado.value);
+    const [suplencias, canciones, biblioteca, asignaciones, oraciones, ensayos, recordatoriosManuales, aperturasDisponibilidad, publicacionHorarios, plazosDisponibilidad] = resultados.map(resultado => resultado.value);
 
     await actualizarUltimaRevision(estado.ref);
-    console.log(`[NOTIFICACIONES] Revisión ${inicio.toFormat('yyyy-LL-dd HH:mm')} | suplencias=${suplencias} canciones=${canciones} biblioteca=${biblioteca} asignaciones=${asignaciones} oraciones=${oraciones} ensayos=${ensayos} recordatoriosManuales=${recordatoriosManuales} aperturaMes=${aperturaMes} publicacionHorarios=${publicacionHorarios} avisosPlazo=${plazosDisponibilidad}`);
+    console.log(`[NOTIFICACIONES] Revisión ${inicio.toFormat('yyyy-LL-dd HH:mm')} | suplencias=${suplencias} canciones=${canciones} biblioteca=${biblioteca} asignaciones=${asignaciones} oraciones=${oraciones} ensayos=${ensayos} recordatoriosManuales=${recordatoriosManuales} aperturasDisponibilidad=${aperturasDisponibilidad} publicacionHorarios=${publicacionHorarios} avisosPlazo=${plazosDisponibilidad}`);
   } catch (error) {
     console.error('[NOTIFICACIONES] Error durante la revisión:', error);
     // En GitHub Actions --once debe devolver un código distinto de cero si

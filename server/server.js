@@ -653,7 +653,7 @@ async function enviarEventoUnico(eventKey, notification, destinatarios) {
 }
 
 async function procesarSuplencias(now, initializedAtMs) {
-  const monthKeys = [numeroMesClave(now), mesAnteriorClave(now), mesSiguienteClave(now)];
+  const monthKeys = [numeroMesClave(now), mesAnteriorClave(now), mesSiguienteClave(now), numeroMesClave(now.plus({ months: 2 }))];
   const snapshots = await Promise.all(monthKeys.map(key => db.collection('horarios_servicios').where('mes_anio', '==', key).get()));
   let procesadas = 0;
 
@@ -697,7 +697,7 @@ async function procesarSuplencias(now, initializedAtMs) {
 }
 
 async function procesarCanciones(now, initializedAtMs) {
-  const monthKeys = [numeroMesClave(now), mesSiguienteClave(now)];
+  const monthKeys = [numeroMesClave(now), mesSiguienteClave(now), numeroMesClave(now.plus({ months: 2 }))];
   const [snapshots, mesesVisibles] = await Promise.all([
     Promise.all(monthKeys.map(key => db.collection('horarios_servicios').where('mes_anio', '==', key).get())),
     obtenerMesesConHorariosVisibles()
@@ -821,7 +821,7 @@ async function obtenerMesesConHorariosVisibles() {
 }
 
 async function procesarAsignaciones(now) {
-  const monthKeys = [numeroMesClave(now), mesSiguienteClave(now)];
+  const monthKeys = [numeroMesClave(now), mesSiguienteClave(now), numeroMesClave(now.plus({ months: 2 }))];
   const [snapshots, mesesVisibles] = await Promise.all([
     Promise.all(monthKeys.map(key => db.collection('horarios_servicios').where('mes_anio', '==', key).get())),
     obtenerMesesConHorariosVisibles()
@@ -888,7 +888,7 @@ async function procesarAsignaciones(now) {
 
 
 async function procesarAsignacionesOracion(now) {
-  const monthKeys = [numeroMesClave(now), mesSiguienteClave(now)];
+  const monthKeys = [numeroMesClave(now), mesSiguienteClave(now), numeroMesClave(now.plus({ months: 2 }))];
   const snapshots = await Promise.all(monthKeys.map(key => db.collection('asignaciones_oracion').where('mes_anio', '==', key).get()));
   let procesadas = 0;
 
@@ -899,7 +899,7 @@ async function procesarAsignacionesOracion(now) {
       const fechaTextoISO = String(data.fecha || '').trim();
       if (!uid || !/^\d{4}-\d{2}-\d{2}$/.test(fechaTextoISO)) continue;
       const fechaOracion = DateTime.fromISO(fechaTextoISO, { zone: APP_TIMEZONE }).startOf('day');
-      if (!fechaOracion.isValid || fechaOracion < now.startOf('day') || fechaOracion > now.plus({ months: 1 }).endOf('month')) continue;
+      if (!fechaOracion.isValid || fechaOracion < now.startOf('day') || fechaOracion > now.plus({ months: 2 }).endOf('month')) continue;
 
       const modos = momentosAvisoCalendario(fechaOracion, now);
       if (!modos.length) continue;
@@ -929,7 +929,7 @@ async function procesarAsignacionesOracion(now) {
 }
 
 async function procesarEnsayos(now) {
-  const monthKeys = [numeroMesClave(now), mesSiguienteClave(now)];
+  const monthKeys = [numeroMesClave(now), mesSiguienteClave(now), numeroMesClave(now.plus({ months: 2 }))];
   const [snapshots, mesesVisibles] = await Promise.all([
     Promise.all(monthKeys.map(key => db.collection('ensayos_servicios').where('mes_anio', '==', key).get())),
     obtenerMesesConHorariosVisibles()
@@ -943,7 +943,7 @@ async function procesarEnsayos(now) {
       if (!mesesVisibles.has(String(data.mes_anio || ''))) continue;
       const ensayoDt = fechaEnsayo(data);
       // No enviar recordatorios atrasados después de que el ensayo ya comenzó.
-      if (!ensayoDt || ensayoDt <= now || ensayoDt > now.plus({ months: 2 })) continue;
+      if (!ensayoDt || ensayoDt <= now || ensayoDt > now.plus({ months: 2 }).endOf('month')) continue;
 
       const serviceKey = data.dia_servicio;
       let horario = null;
@@ -1047,11 +1047,15 @@ async function procesarSolicitudRecordatorioDisponibilidad(solicitudSnap, solici
     });
     return true;
   }
-  const mesesPermitidos = new Set([numeroMesClave(now), mesSiguienteClave(now)]);
+  const mesesPermitidos = new Set([
+    numeroMesClave(now),
+    mesSiguienteClave(now),
+    numeroMesClave(now.plus({ months: 2 }))
+  ]);
   if (!mesesPermitidos.has(mesClave)) {
     await solicitudRef.update({
       estado: 'error',
-      error: 'Solo se permiten recordatorios del mes actual o del siguiente.',
+      error: 'Solo se permiten recordatorios de los tres meses habilitados: mes actual, mes siguiente y mes siguiente arriba.',
       procesado_en: FieldValue.serverTimestamp()
     });
     return true;
@@ -1304,7 +1308,7 @@ async function procesarAperturasDisponibilidad(now, initializedAtMs) {
   const plazos = data.plazos_disponibilidad && typeof data.plazos_disponibilidad === 'object'
     ? data.plazos_disponibilidad
     : {};
-  const mesesObjetivo = [now, now.plus({ months: 1 })];
+  const mesesObjetivo = [now, now.plus({ months: 1 }), now.plus({ months: 2 })];
   let procesadas = 0;
 
   for (const mes of mesesObjetivo) {
@@ -1372,11 +1376,16 @@ async function procesarAvisosPlazoDisponibilidad(now) {
   if (!plazos || typeof plazos !== 'object') return 0;
 
   const hoy = now.toISODate();
-  const mesesGestionables = new Set([numeroMesClave(now), mesSiguienteClave(now)]);
+  const mesesGestionables = new Set([
+    numeroMesClave(now),
+    mesSiguienteClave(now),
+    numeroMesClave(now.plus({ months: 2 }))
+  ]);
   let procesadas = 0;
   for (const [mesClave, plazo] of Object.entries(plazos)) {
     // Solo se notifican los períodos que la aplicación permite gestionar:
-    // mes actual y mes siguiente. Evita avisos atrasados de configuraciones antiguas.
+    // mes actual, mes siguiente y mes siguiente arriba. Evita avisos atrasados
+    // de configuraciones antiguas y conserva independencia entre cada mes.
     if (!mesesGestionables.has(String(mesClave))) continue;
     const inicioTexto = String(plazo?.inicio || '');
     const limiteTexto = String(plazo?.limite || '');
